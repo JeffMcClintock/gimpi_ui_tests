@@ -19,6 +19,7 @@
 #include "Drawing.h"
 #include "backends/CpuGfx.h"
 #include "helpers/DecodeImage.h" // platform image decoding, injected into the CPU factory
+#include "helpers/DecodeBmp.h"
 #include "helpers/SavePng.h"
 #include "DrawingTestContext.h"
 
@@ -444,6 +445,85 @@ TEST(CpuBackend, LoadImageWithoutDecoderReportsNoSupport)
     gmpi::drawing::api::IBitmap* raw{};
     EXPECT_EQ(bare.loadImageU("anything.png", &raw), gmpi::ReturnCode::NoSupport);
     EXPECT_EQ(raw, nullptr);
+}
+
+namespace
+{
+// `extra` is whatever follows the 40 standard header bytes: masks, the rest of a V4 header, a palette.
+std::vector<uint8_t> makeBmp(int32_t w, int32_t h, uint32_t bpp, uint32_t compression, uint32_t headerSize,
+                             const std::vector<uint8_t>& extra, const std::vector<uint8_t>& rows, uint32_t coloursUsed = 0)
+{
+    std::vector<uint8_t> f{ 'B', 'M' };
+    const auto u16 = [&](uint32_t v) { f.push_back(uint8_t(v)); f.push_back(uint8_t(v >> 8)); };
+    const auto u32 = [&](uint32_t v) { u16(v & 0xFFFF); u16(v >> 16); };
+
+    const uint32_t offset = 14 + 40 + uint32_t(extra.size());
+    u32(offset + uint32_t(rows.size())); u32(0); u32(offset);
+    u32(headerSize); u32(uint32_t(w)); u32(uint32_t(h)); u16(1); u16(bpp); u32(compression);
+    u32(0); u32(2835); u32(2835); u32(coloursUsed); u32(0);
+    f.insert(f.end(), extra.begin(), extra.end());
+    f.insert(f.end(), rows.begin(), rows.end());
+    return f;
+}
+} // namespace
+
+// Linux has no OS image decoder, so .bmp goes through helpers/DecodeBmp.h. Windows checks it against WIC.
+TEST(CpuBackend, BmpDecodes)
+{
+    struct Case { const char* name; std::vector<uint8_t> file; uint32_t w, h; std::vector<uint8_t> rgba; };
+
+    std::vector<uint8_t> v4Alpha{ 0,0,0xFF,0, 0,0xFF,0,0, 0xFF,0,0,0, 0,0,0,0xFF, 'B','G','R','s' };
+    v4Alpha.resize(68); // + endpoints and gamma
+
+    const Case cases[] = {
+        { "24-bit, bottom-up, padded rows",
+          makeBmp(3, 2, 24, 0, 40, {}, { 255,255,255, 0,0,0, 30,20,10, 0,0,0,   0,0,255, 0,255,0, 255,0,0, 0,0,0 }),
+          3, 2, { 255,0,0,255, 0,255,0,255, 0,0,255,255,   255,255,255,255, 0,0,0,255, 10,20,30,255 } },
+        { "8-bit, top-down, two colours",
+          makeBmp(2, -2, 8, 0, 40, { 30,20,10,0, 60,50,40,0 }, { 0,1,0,0, 1,1,0,0 }, 2),
+          2, 2, { 10,20,30,255, 40,50,60,255,   40,50,60,255, 40,50,60,255 } },
+        { "8-bit RLE: run, literal, short line",
+          makeBmp(4, 2, 8, 1, 40, { 30,20,10,0, 60,50,40,0 }, { 0,3,1,0,1,0, 0,0,   4,1, 0,0, 0,1 }, 2),
+          4, 2, { 40,50,60,255, 40,50,60,255, 40,50,60,255, 40,50,60,255,
+                  40,50,60,255, 10,20,30,255, 40,50,60,255, 0,0,0,255 } },
+        { "16-bit 565 widens by bit replication",
+          makeBmp(2, 1, 16, 3, 40, { 0,0xF8,0,0, 0xE0,0x07,0,0, 0x1F,0,0,0 }, { 0x00,0xF8, 0x63,0x18 }),
+          2, 1, { 255,0,0,255, 24,12,24,255 } },
+        { "32-bit V4 BGRA keeps alpha",
+          makeBmp(2, 1, 32, 3, 108, v4Alpha, { 30,20,10,128, 0,0,255,0 }),
+          2, 1, { 10,20,30,128, 255,0,0,0 } },
+        { "32-bit BI_RGB is opaque",
+          makeBmp(1, 1, 32, 0, 40, {}, { 30,20,10,77 }),
+          1, 1, { 10,20,30,255 } },
+    };
+
+#ifdef _WIN32
+    CpuTestContext ctx; // COM, for WIC
+#endif
+
+    for (const auto& c : cases)
+    {
+        DecodedImage image;
+        ASSERT_TRUE(decodeBmpMemory(c.file.data(), c.file.size(), image)) << c.name;
+        EXPECT_EQ(image.width, c.w) << c.name;
+        EXPECT_EQ(image.height, c.h) << c.name;
+        EXPECT_EQ(image.pixels, c.rgba) << c.name;
+
+#ifdef _WIN32
+        DecodedImage wic;
+        ASSERT_TRUE(decodeImageMemory(c.file.data(), c.file.size(), wic)) << c.name;
+        EXPECT_EQ(image.pixels, wic.pixels) << c.name << ": differs from WIC";
+#endif
+    }
+
+    // Truncated pixels and a bare signature fail, they don't read past the end.
+    DecodedImage image;
+    auto truncated = cases[0].file;
+    truncated.resize(truncated.size() - 8);
+    EXPECT_FALSE(decodeBmpMemory(truncated.data(), truncated.size(), image));
+
+    const std::vector<uint8_t> stub(26, 'B');
+    EXPECT_FALSE(decodeBmpMemory(stub.data(), stub.size(), image));
 }
 
 TEST(CpuBackend, FillContainsPoint)
